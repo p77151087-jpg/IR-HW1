@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+tmp/
+*.log
+*.lock
+.coverage
+data/download_state.json
+data/raw_sync_state.json
+data/rejected/

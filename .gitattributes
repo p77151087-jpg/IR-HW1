@@ -1,0 +1,5 @@
+# Keep downloaded XML and persisted data byte-for-byte across Git checkouts.
+/data/raw/*.xml -text
+/data/processed/*.jsonl -text
+/data/index.json -text
+/data/manifest.jsonl -text
