@@ -1,4 +1,4 @@
-"""One tokenizer shared by word statistics, indexing, queries and evaluation."""
+"""Tokenizer shared by full-text word statistics, indexing, queries and evaluation."""
 import unicodedata
 from functools import lru_cache
 from importlib.metadata import version

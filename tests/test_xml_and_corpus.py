@@ -9,45 +9,72 @@ from ir_hw1.storage import load_documents, read_manifest
 from ir_hw1.xml_parser import ParseError, articles_in_xml, parse_article
 
 
-def sample(body='<p>Nested <italic>cancer</italic> text.</p>', namespace=""):
+def sample(body='<p>Nested <italic>cancer</italic> text.</p>', namespace="", abstract='<p>Abstract only.</p>'):
     return f'''<article {namespace}><front><article-meta><article-id pub-id-type="pmc">42</article-id>
     <title-group><article-title>A <italic>study</italic></article-title></title-group>
-    <abstract><p>Abstract only.</p></abstract></article-meta></front><body>{body}</body>
+    <abstract>{abstract}</abstract></article-meta></front><body>{body}</body>
     <floats-group><fig id="f1"><caption><p>Unique caption.</p></caption></fig></floats-group>
     <back><ref-list><ref><mixed-citation>Excludedreference.</mixed-citation></ref></ref-list></back></article>'''.encode()
 
 
 def test_namespace_oai_and_nested():
-    article = sample('<sec><title>Results</title><p>Nested <italic>cancer</italic> text.</p><fig id="f1"><caption><p>Unique caption.</p></caption></fig><table-wrap><table><tr><th>Group</th><td><p>Cell text</p></td></tr></table></table-wrap></sec>', 'xmlns="urn:jats"')
+    article = sample(namespace='xmlns="urn:jats"', abstract='<sec><title>Results</title><p>Nested <italic>cancer</italic> text.</p><fig id="f1"><caption><p>Unique caption.</p></caption></fig><table-wrap><table><tr><th>Group</th><td><p>Cell text</p></td></tr></table></table-wrap></sec>')
     wrapped = b'<OAI-PMH xmlns="urn:oai"><GetRecord><record><metadata>' + article + b'</metadata></record></GetRecord></OAI-PMH>'
-    doc = parse_article(articles_in_xml(wrapped)[0])
+    doc = parse_article(articles_in_xml(wrapped)[0], content_scope="abstract")
     texts = [b.text for b in doc.blocks]
     assert doc.pmcid == "PMC42" and doc.title == "A study"
-    assert texts.count("Unique caption.") == 1
-    assert texts.count("Nested cancer text.") == 1
-    assert texts.count("Cell text") == 1
-    assert "Excludedreference." not in texts
-    assert any("Excludedreference." in b.text for b in doc.back_blocks)
-    assert next(b for b in doc.blocks if b.text == "Cell text").narrative is False
+    assert texts == ["Nested cancer text."]
+    assert doc.blocks[0].section == "摘要 / Results"
+    assert doc.back_blocks == []
+    # Full-text mode still includes headings, captions and tables without duplicates.
+    full = parse_article(articles_in_xml(wrapped)[0])
+    full_texts = [b.text for b in full.blocks]
+    assert full_texts.count("Unique caption.") == 1
+    assert full_texts.count("Cell text") == 1
+    assert "Results" in full_texts and "A study" in full_texts
+    assert "Excludedreference." not in full_texts
+    assert next(b for b in full.blocks if b.text == "Cell text").narrative is False
 
 
 def test_nested_paragraph_no_duplication():
-    doc = parse_article(articles_in_xml(sample('<p>Before.<list><list-item><p>Inner.</p></list-item></list>After.</p>'))[0])
-    assert [b.text for b in doc.blocks if b.kind == "body"] == ["Before.", "Inner.", "After."]
+    doc = parse_article(articles_in_xml(sample(abstract='<p>Before.<list><list-item><p>Inner.</p></list-item></list>After.</p>'))[0])
+    assert [b.text for b in doc.blocks if b.kind == "abstract"] == ["Before.", "Inner.", "After."]
 
 
 def test_inline_citations_do_not_join_words():
-    doc = parse_article(articles_in_xml(sample('<p>TBM<xref ref-type="bibr">2</xref> improved. Inter<italic>leukin</italic> works.</p>'))[0])
-    assert next(b.text for b in doc.blocks if b.kind == "body") == "TBM 2 improved. Interleukin works."
+    doc = parse_article(articles_in_xml(sample(abstract='<p>TBM<xref ref-type="bibr">2</xref> improved. Inter<italic>leukin</italic> works.</p>'))[0])
+    assert next(b.text for b in doc.blocks if b.kind == "abstract") == "TBM 2 improved. Interleukin works."
 
 
-@pytest.mark.parametrize("raw", [b"<broken", b"<article/>", sample(""), sample().replace(b">42<", b">bad<"),
+@pytest.mark.parametrize("raw", [b"<broken", b"<article/>", sample().replace(b">42<", b">bad<"),
     b'<OAI-PMH><error code="idDoesNotExist">gone</error></OAI-PMH>',
     b'<OAI-PMH><header status="deleted"/></OAI-PMH>',
     b'<!DOCTYPE article [<!ENTITY x SYSTEM "file:///secret">]><article>&x;</article>'])
 def test_invalid_xml(raw):
     with pytest.raises(ParseError):
         parse_article(articles_in_xml(raw)[0])
+
+
+@pytest.mark.parametrize("body", [None, "", "   ", "<sec><title>Results</title></sec>",
+                                  "<table><tr><td>Measurement</td></tr></table>"])
+def test_import_and_search_available_text_without_narrative_body(tmp_path, body):
+    from ir_hw1.index import load_snapshot
+    from ir_hw1.library import upload_xml
+    from ir_hw1.search import search
+
+    raw = sample(body or "")
+    if body is None:
+        raw = raw.replace(b"<body></body>", b"")
+    assert upload_xml(tmp_path, "article.xml", raw)[0]["status"] == "imported"
+    documents, index = load_snapshot(tmp_path)
+    doc = documents["PMC42"]
+    assert search(index, "abstract").document_ids == ["PMC42"]
+    assert doc.content_scope == "full"
+    assert search(index, "study").document_ids == ["PMC42"]
+    assert any(b.text == "Unique caption." for b in doc.blocks)
+    assert any("Excludedreference." in b.text for b in doc.back_blocks)
+    assert search(index, "excludedreference").document_ids == []
+    assert upload_xml(tmp_path, "article.xml", raw)[0]["status"] == "duplicate"
 
 
 def test_import_duplicate_update_and_failure(tmp_path):

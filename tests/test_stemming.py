@@ -1,5 +1,6 @@
 """Porter matching, original offsets and dual-index lifecycle; fixtures stay local."""
 import copy
+import html
 import json
 import socket
 import subprocess
@@ -22,6 +23,15 @@ from ir_hw1.sync import sync_raw_folder
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def write_raw(data_dir, pmcid, text):
+    (data_dir / "raw").mkdir(exist_ok=True)
+    (data_dir / "raw" / f"{pmcid}.xml").write_text(
+        f'<article><front><article-meta><article-id pub-id-type="pmc">{pmcid}</article-id>'
+        '<title-group><article-title>Synthetic Porter example</article-title></title-group>'
+        f'<abstract><p>{html.escape(text)}</p></abstract></article-meta></front>'
+        '<body><p>Excluded body.</p></body></article>', encoding="utf-8")
+
+
 def make_document(pmcid, text):
     doc = Document(pmcid, "Synthetic Porter example", [TextBlock("b0", "body", "Body", text)])
     doc.statistics = compute_statistics(doc)
@@ -32,9 +42,13 @@ def make_document(pmcid, text):
 def porter_corpus(tmp_path):
     texts = ["A patient connects.", "Patients connected. The therapy helps.",
              "Connecting therapies help patients."]
-    docs = {f"PMC{i}": make_document(f"PMC{i}", text) for i, text in enumerate(texts, 1)}
-    save_documents(tmp_path, docs)
-    save_index(tmp_path, build_index(docs))
+    for i, text in enumerate(texts, 1):
+        write_raw(tmp_path, f"PMC{i}", text)
+    from ir_hw1.corpus import import_bytes
+    for path in (tmp_path / "raw").iterdir():
+        import_bytes(path.read_bytes(), tmp_path, "test:abstracts", path.relative_to(tmp_path).as_posix(),
+                     content_scope="abstract")
+    sync_raw_folder(tmp_path)
     return tmp_path
 
 
@@ -90,6 +104,7 @@ def test_merged_tf_original_highlights_and_unchanged_statistics():
 def test_old_or_incompatible_index_rebuilt_without_reparsing(porter_corpus, damage):
     _, index = load_snapshot(porter_corpus)
     original_articles = (porter_corpus / "processed/articles.jsonl").read_bytes()
+    original_manifest = (porter_corpus / "manifest.jsonl").read_bytes()
     if damage == "legacy":
         index["version"] = 1
         index.pop("porter_postings")
@@ -102,12 +117,12 @@ def test_old_or_incompatible_index_rebuilt_without_reparsing(porter_corpus, dama
     save_index(porter_corpus, index)
     with pytest.raises(StorageError):
         load_snapshot(porter_corpus)
-    # No raw XML is available: a search-only index upgrade must not require it.
+    # A search-only index upgrade must not reimport unchanged source files.
     assert sync_raw_folder(porter_corpus).rebuilt
     _, repaired = load_snapshot(porter_corpus)
     assert search(repaired, "therapy", stemming=True).document_ids == ["PMC2", "PMC3"]
     assert (porter_corpus / "processed/articles.jsonl").read_bytes() == original_articles
-    assert not (porter_corpus / "manifest.jsonl").exists()
+    assert (porter_corpus / "manifest.jsonl").read_bytes() == original_manifest
     before = (porter_corpus / "index.json").read_bytes()
     assert not sync_raw_folder(porter_corpus).rebuilt
     assert (porter_corpus / "index.json").read_bytes() == before
@@ -134,11 +149,14 @@ def test_cli_stemming_option(porter_corpus, capsys):
     assert main(["--data-dir", str(porter_corpus), "search", "connect", "--stemming"]) == 0
     response, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
     assert response["stemming"] is True
+    # Filtering A/The makes PMC2 and PMC3 equal vectors; IDs break the tie.
     assert response["document_ids"] == ["PMC1", "PMC2", "PMC3"]
+    assert response["relevance"] is True
+    assert response["ranking"] == "tfidf"
 
 
-def test_real_corpus_matches_full_scan_and_fresh_offline_process():
-    docs, index = load_snapshot()
+def test_real_corpus_matches_full_scan_and_fresh_offline_process(real_corpus):
+    docs, index = load_snapshot(real_corpus)
     queries = ["therapies", "patient", "patients", "connect", "cancer treatment", "connect missingxyz", "..."]
     for stemming in (False, True):
         words = {doc_id: set(query_terms(" ".join(b.text for b in doc.blocks), stemming=stemming))
@@ -160,41 +178,55 @@ _, index = load_snapshot()
 assert len(search(index, 'therapies').document_ids) == 1
 assert len(search(index, 'therapies', stemming=True).document_ids) == 10
 """
-    subprocess.run([sys.executable, "-c", script], cwd=ROOT, check=True, capture_output=True, text=True)
+    script = "import sys; from pathlib import Path\n" + script.replace("load_snapshot()", "load_snapshot(Path(sys.argv[1]))")
+    subprocess.run([sys.executable, "-c", script, str(real_corpus)], cwd=ROOT, check=True, capture_output=True, text=True)
 
 
-def test_ui_toggle_highlights_pagination_and_offline_restart(porter_corpus, monkeypatch):
-    docs, _ = load_snapshot(porter_corpus)
+def test_ui_fixed_porter_migrates_old_settings_highlights_and_offline_restart(porter_corpus, monkeypatch):
     for i in range(4, 9):
-        docs[f"PMC{i}"] = make_document(f"PMC{i}", "Therapies help.")
-    save_documents(porter_corpus, docs)
-    save_index(porter_corpus, build_index(docs))
+        write_raw(porter_corpus, f"PMC{i}", "Therapies help.")
+    sync_raw_folder(porter_corpus)
     before = (porter_corpus / "index.json").read_bytes()
     monkeypatch.setenv("IR_HW1_DATA_DIR", str(porter_corpus))
     monkeypatch.setattr(socket.socket, "connect", lambda *a: pytest.fail("Porter search must stay offline"))
     app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
-    assert not app.toggle(key="stemming").value
+    assert not any(t.key == "stemming" for t in app.toggle)
     app.text_input(key="query").set_value("therapy")
     app.button[0].click().run()
-    assert any(m.label == "符合文章" and m.value == "1" for m in app.metric)
-    # Switching alone reruns the submitted query; no second submit is needed.
-    app.toggle(key="stemming").set_value(True).run()
+    # An older open session cannot turn stemming off or keep an invalid page.
+    app.session_state["stemming"] = False
+    app.session_state["search_controls"] = {"query": "therapy", "stemming": False}
+    app.session_state["result_page"] = 99
+    app.session_state["selected_result"] = "PMC1"
+    app.run()
     assert not app.exception
     assert any(m.label == "符合文章" and m.value == "7" for m in app.metric)
+    assert app.number_input(key="result_page").value == 1
+    assert "selected_result" not in app.session_state
+    assert "stemming" not in app.session_state
+    assert "stemming" not in app.session_state["search_controls"]
     assert any("<mark>therapies</mark>" in m.value for m in app.markdown)
     app.button(key="open_PMC3").click().run()
     assert any(m.label == "單字數" and m.value == "4" for m in app.metric)
     app.checkbox(key="hits_PMC3").check().run()
     assert not app.exception
     app.number_input(key="result_page").set_value(2).run()
-    app.toggle(key="stemming").set_value(False).run()
+    assert app.number_input(key="result_page").value == 2
+    app.radio(key="view").set_value("文章管理").run()
+    app.radio(key="view").set_value("搜尋文章").run()
+    assert not any(t.key == "stemming" for t in app.toggle)
+    assert app.text_input(key="query").value == "therapy"
+    # Streamlit removes the page widget off-view; returning starts at page one.
+    assert app.number_input(key="result_page").value == 1
+    app.text_input(key="query").set_value("patients")
+    app.button[0].click().run()
     assert not app.exception
     assert app.number_input(key="result_page").value == 1
-    assert any(m.label == "符合文章" and m.value == "1" for m in app.metric)
+    assert any(m.label == "符合文章" and m.value == "3" for m in app.metric)
     assert "selected_result" not in app.session_state
     assert (porter_corpus / "index.json").read_bytes() == before
     again = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
-    again.toggle(key="stemming").set_value(True).run()
+    assert not any(t.key == "stemming" for t in again.toggle)
     again.text_input(key="query").set_value("therapy")
     again.button[0].click().run()
     assert not again.exception

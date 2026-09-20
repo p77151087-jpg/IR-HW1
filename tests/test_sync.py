@@ -1,6 +1,7 @@
 """Automatic folder import; all fabricated PMCID content stays in tmp_path."""
 import os
 import socket
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from ir_hw1 import sync
 from ir_hw1.corpus import import_folder
 from ir_hw1.index import build_index, load_snapshot, save_index
 from ir_hw1.search import search
-from ir_hw1.storage import load_documents, read_manifest
+from ir_hw1.storage import load_documents, read_manifest, write_json
 
 FIXTURE = Path(__file__).parent / "fixtures/synthetic.xml"
 APP = Path(__file__).resolve().parents[1] / "app.py"
@@ -88,8 +89,8 @@ def test_invalid_new_file_preserves_corpus_logs_once_and_recovers(tmp_path):
     assert len(load_snapshot(tmp_path)[0]) == 4
     assert not sync.sync_raw_folder(tmp_path).rebuilt  # Repeated PMCID remains deduplicated.
     bad.unlink()
-    assert not sync.sync_raw_folder(tmp_path).rebuilt
-    assert len(load_snapshot(tmp_path)[0]) == 4  # Removing raw is not deleting saved articles.
+    assert sync.sync_raw_folder(tmp_path).rebuilt
+    assert len(load_snapshot(tmp_path)[0]) == 3
 
 
 def test_oversize_file_logs_once_then_recovers(tmp_path, monkeypatch):
@@ -117,6 +118,26 @@ def test_parser_version_change_reimports_source(tmp_path, monkeypatch):
     assert calls == ["raw/articles.XML"]
 
 
+def test_parser_upgrade_retries_rejected_article_in_empty_library(tmp_path):
+    raw = b'<article><front><article-meta><article-id pub-id-type="pmc">700</article-id><title-group><article-title>Available article</article-title></title-group><abstract><p>Available abstract.</p></abstract></article-meta></front></article>'
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw/article.xml").write_bytes(raw)
+    write_json(tmp_path / "raw_sync_state.json", {
+        "policy": {"parser": "jats-blocks-v1", "sentence_rules": sync.SENTENCE_VERSION,
+                   "preprocessing": sync.PREPROCESSING},
+        "files": {"raw/article.xml": {"sha256": hashlib.sha256(raw).hexdigest(),
+                  "records": [{"pmcid": "", "status": "failed", "reason": "缺少實際正文"}]}},
+    })
+    result = sync.sync_raw_folder(tmp_path)
+    assert result.imported == 1 and not result.errors
+    documents, index = load_snapshot(tmp_path)
+    assert set(documents) == {"PMC700"}
+    assert search(index, "abstract").document_ids == ["PMC700"]
+    before = snapshots(tmp_path)
+    sync.sync_raw_folder(tmp_path)
+    assert snapshots(tmp_path) == before
+
+
 def test_busy_writer_leaves_files_untouched(tmp_path):
     seed(tmp_path)
     with FileLock(str(tmp_path / ".writer.lock")):
@@ -133,11 +154,11 @@ def test_ui_raw_only_refresh_new_article_and_fresh_session(tmp_path, monkeypatch
     assert any("自動更新" in s.value for s in app.success)
     app.text_input(key="query").set_value("cancer treatment")
     app.button[0].click().run()
-    assert any(m.label == "符合文章" and m.value == "1" for m in app.metric)
+    assert any(m.label == "符合文章" and m.value == "3" for m in app.metric)
     (tmp_path / "raw/new.xml").write_bytes(FIXTURE.read_bytes().replace(b'>2</article-id>', b'>4</article-id>'))
     app.run()
     assert not app.exception
-    assert any(m.label == "符合文章" and m.value == "2" for m in app.metric)
+    assert any(m.label == "符合文章" and m.value == "4" for m in app.metric)
     app.button(key="open_PMC4").click().run()
     assert any(m.label == "單字數" and m.value == "3" for m in app.metric)
     again = AppTest.from_file(str(APP), default_timeout=30).run()

@@ -27,6 +27,7 @@ class Document:
     sha256: str = ""
     back_blocks: list[TextBlock] = field(default_factory=list)
     statistics: dict = field(default_factory=dict)
+    content_scope: str = "full"
 
     def to_dict(self) -> dict:
         return asdict(self)

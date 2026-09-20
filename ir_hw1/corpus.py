@@ -12,7 +12,7 @@ import requests
 from filelock import FileLock
 
 from .models import Document
-from .storage import append_manifest, atomic_write, load_documents, read_manifest, save_documents, write_json
+from .storage import append_manifest, atomic_write, load_deleted, load_documents, read_manifest, save_documents, write_json
 from .xml_parser import MAX_XML_BYTES, ParseError, articles_in_xml, descendants, first, parse_article, parse_xml_root, readable
 
 OAI_URL = "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh/"
@@ -24,7 +24,8 @@ def utc_now() -> str:
 
 def import_bytes(raw: bytes, data_dir: Path, source_url: str, raw_path: str,
                  acquired_at: str | None = None, require_reuse: bool = False,
-                 expected_pmcid: str | None = None) -> list[dict]:
+                 expected_pmcid: str | None = None, restore_deleted: bool = False,
+                 content_scope: str | None = None) -> list[dict]:
     """Import independently per article; one bad article never discards successes."""
     timestamp = acquired_at or utc_now()
     base = {"source_url": source_url, "raw_path": raw_path, "acquired_at": timestamp,
@@ -32,6 +33,8 @@ def import_bytes(raw: bytes, data_dir: Path, source_url: str, raw_path: str,
             "pmcid": expected_pmcid or "", "license": "", "license_url": "", "language": ""}
     results = []
     documents = load_documents(data_dir)
+    deleted = load_deleted(data_dir)
+    restored = False
     try:
         articles = articles_in_xml(raw)
     except ParseError as exc:
@@ -41,9 +44,16 @@ def import_bytes(raw: bytes, data_dir: Path, source_url: str, raw_path: str,
     for article in articles:
         record = dict(base)
         try:
-            document = parse_article(article)
-            record.update({"pmcid": document.pmcid, "license": document.license,
-                           "license_url": document.license_url, "language": document.language})
+            document = parse_article(article, content_scope=content_scope or "full")
+            previous = documents.get(document.pmcid)
+            if content_scope is None:
+                saved_scope = (previous.content_scope if previous else
+                               deleted.get(document.pmcid, {}).get("document", {}).get("content_scope", "full"))
+                if saved_scope != document.content_scope:
+                    document = parse_article(article, content_scope=saved_scope)
+            record.update({"pmcid": document.pmcid, "pmid": document.pmid, "license": document.license,
+                           "license_url": document.license_url, "language": document.language,
+                           "content_scope": document.content_scope})
             if expected_pmcid and document.pmcid != expected_pmcid:
                 raise ParseError("回傳 PMCID 與請求不一致")
             if require_reuse:
@@ -51,10 +61,15 @@ def import_bytes(raw: bytes, data_dir: Path, source_url: str, raw_path: str,
                     raise ParseError("主要 demo 語料限定英文")
                 if not reusable_license(document):
                     raise ParseError("主要 demo 語料需有可辨識的 Creative Commons 授權 URL")
+            if document.pmcid in deleted and not restore_deleted:
+                record.update(status="skipped_deleted", reason="文章已在回收筒，自動匯入略過。")
+                results.append(record)
+                continue
             for key in ("source_url", "raw_path", "acquired_at", "sha256"):
                 setattr(document, key, base[key])
             previous = documents.get(document.pmcid)
             if (previous and previous.sha256 == document.sha256
+                    and previous.content_scope == document.content_scope
                     and previous.blocks == document.blocks and previous.back_blocks == document.back_blocks
                     and previous.statistics == document.statistics):
                 status = "duplicate"
@@ -62,11 +77,17 @@ def import_bytes(raw: bytes, data_dir: Path, source_url: str, raw_path: str,
                 status = "updated" if previous else "imported"
                 documents[document.pmcid] = document
             record.update(status=status, reason="" if document.license else "本機匯入：未提供授權，使用者須確認使用權利")
+            if document.pmcid in deleted:
+                del deleted[document.pmcid]
+                restored = True
+                record["restored"] = True
         except (ParseError, ValueError) as exc:
             record.update(status="failed", reason=str(exc))
         results.append(record)
     if any(record["status"] in {"imported", "updated"} for record in results):
         save_documents(data_dir, documents)
+    if restored:
+        write_json(data_dir / "deleted_articles.json", deleted)
     for record in results:
         append_manifest(data_dir, record)
     return results
@@ -125,8 +146,8 @@ class PMCClient:
         self.request_count = 0
         self.max_requests = min(max_requests, 100)
 
-    def get(self, params: dict) -> tuple[bytes, str]:
-        url = OAI_URL + "?" + urlencode(params)
+    def get(self, params: dict, *, endpoint: str = OAI_URL) -> tuple[bytes, str]:
+        url = endpoint + "?" + urlencode(params)
         for attempt in range(3):
             if self.request_count >= self.max_requests:
                 raise ValueError("已達每次執行 100 次請求上限，已保存進度；大量批次請依官方離峰規範安排。")
@@ -134,7 +155,7 @@ class PMCClient:
             self.last_request = self.clock()
             self.request_count += 1
             try:
-                with self.session.get(OAI_URL, params=params, timeout=(15, 45), stream=True) as response:
+                with self.session.get(endpoint, params=params, timeout=(15, 45), stream=True) as response:
                     if response.status_code == 429 or 500 <= response.status_code <= 599:
                         if attempt == 2:
                             response.raise_for_status()

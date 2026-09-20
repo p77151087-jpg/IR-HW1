@@ -10,10 +10,11 @@ from .corpus import download_corpus, import_folder
 from .index import build_index, load_snapshot, save_index
 from .search import search
 from .storage import DEFAULT_DATA, load_documents
+from .sync import sync_raw_folder
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="IR-HW1 生醫全文搜尋工具")
+    parser = argparse.ArgumentParser(description="IR-HW1 生醫文章搜尋工具")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     commands = parser.add_subparsers(dest="command", required=True)
     download = commands.add_parser("download", help="透過 PMC 官方 OAI-PMH 下載")
@@ -28,7 +29,8 @@ def main(argv=None) -> int:
     commands.add_parser("build", help="從已匯入文章建立本機倒排索引")
     query = commands.add_parser("search")
     query.add_argument("query")
-    query.add_argument("--mode", choices=["AND", "OR"], default="AND")
+    query.add_argument("--mode", choices=["RELEVANCE", "AND", "OR", "PHRASE"], default="RELEVANCE",
+                       help="預設相關性搜尋；相容模式：AND 全部詞、OR 任一詞、PHRASE 連續完整片語")
     query.add_argument("--stemming", action="store_true", help="使用 Porter 詞幹比對（預設原詞比對）")
     commands.add_parser("stats")
     args = parser.parse_args(argv)
@@ -45,6 +47,7 @@ def main(argv=None) -> int:
             print(json.dumps(Counter(r["status"] for r in records), ensure_ascii=False))
             return int(any(r["status"] == "failed" for r in records))
         if args.command == "build":
+            sync_raw_folder(args.data_dir)
             args.data_dir.mkdir(parents=True, exist_ok=True)
             with FileLock(str(args.data_dir / ".writer.lock"), timeout=0):
                 documents = load_documents(args.data_dir)
@@ -57,9 +60,12 @@ def main(argv=None) -> int:
                               "porter_terms": len(index["porter_postings"]),
                               "build_seconds": perf_counter() - start}, ensure_ascii=False))
         else:
-            documents, index = load_snapshot(args.data_dir)
+            sync_raw_folder(args.data_dir)
+            documents = load_documents(args.data_dir)
+            documents, index = load_snapshot(args.data_dir) if documents else ({}, build_index({}))
             if args.command == "search":
-                response = search(index, args.query, args.mode, stemming=args.stemming)
+                response = search(index, args.query, args.mode, stemming=args.stemming,
+                                  documents=documents, ranking="tfidf")
                 print(json.dumps(vars(response), ensure_ascii=False, indent=2))
                 for doc_id in response.document_ids:
                     print(f"{doc_id}: {documents[doc_id].title}")
