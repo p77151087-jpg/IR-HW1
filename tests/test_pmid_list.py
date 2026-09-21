@@ -27,6 +27,10 @@ def pubmed(pmid):
             '</MedlineCitation></PubmedArticle></PubmedArticleSet>').encode()
 
 
+def pubmed_set(*pmids):
+    return b"<PubmedArticleSet>" + b"".join(pubmed(pmid).removeprefix(b"<PubmedArticleSet>").removesuffix(b"</PubmedArticleSet>") for pmid in pmids) + b"</PubmedArticleSet>"
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
 def test_list_encodings_blank_lines_duplicates_and_order(encoding):
     parsed = parse_pmid_list(" 33126180\r\n\nPMID: 39283431\n33126180\n".encode(encoding))
@@ -58,14 +62,15 @@ def test_batch_validates_every_id_before_creating_data(tmp_path, monkeypatch, va
 def test_partial_failure_dedupe_retry_restore_and_offline_reload(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     client = Mock()
-    client.get.side_effect = [(pubmed("999"), PUBMED_URL), requests.Timeout(), (pubmed("1001"), PUBMED_URL)]
+    client.get.side_effect = [(pubmed_set("1001", "999"), PUBMED_URL)]
     factory = Mock(return_value=client)
     monkeypatch.setattr("ir_hw1.library.PMCClient", factory)
     progress = Mock()
     records = download_pmids(tmp_path, ["999", "1000", "999", "1001"], progress=progress)
     assert [r["status"] for r in records] == ["imported", "download_failed", "imported"]
     assert [r["pmid"] for r in records] == ["999", "1000", "1001"]
-    assert factory.call_count == 1 and client.get.call_count == 3
+    assert factory.call_count == 1 and client.get.call_count == 1
+    assert client.get.call_args.args[0]["id"] == "999,1000,1001"
     client.session.close.assert_called_once()
     assert progress.call_args.args == (3, 3, "1001")
     docs, index = load_snapshot(tmp_path)
@@ -77,7 +82,8 @@ def test_partial_failure_dedupe_retry_restore_and_offline_reload(tmp_path, monke
     client.get.side_effect = [(pubmed("1000"), PUBMED_URL)]
     again = download_pmids(tmp_path, ["999", "1000", "1001"])
     assert [r["status"] for r in again] == ["duplicate", "imported", "duplicate"]
-    assert client.get.call_count == 4  # Retry fetches only the failed PMID.
+    assert client.get.call_count == 2  # Retry fetches only the failed PMID.
+    assert client.get.call_args.args[0]["id"] == "1000"
     delete_articles(tmp_path, ["PMID1000"])
     client.get.side_effect = [(pubmed("1000"), PUBMED_URL)]
     assert download_pmids(tmp_path, ["1000"])[0]["restored"]
@@ -89,10 +95,11 @@ def test_partial_failure_dedupe_retry_restore_and_offline_reload(tmp_path, monke
 
 def test_shared_client_preserves_rate_and_attempt_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("ir_hw1.library.PMIDS_PER_REQUEST", 2)
     session = Mock()
     def get(endpoint, *, params, **kwargs):
         response = Mock(status_code=200)
-        response.iter_content.return_value = [pubmed(params["id"])]
+        response.iter_content.return_value = [pubmed_set(*params["id"].split(","))]
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         return response
@@ -100,11 +107,11 @@ def test_shared_client_preserves_rate_and_attempt_budget(tmp_path, monkeypatch):
     sleeps = []
     client = PMCClient(session=session, sleeper=sleeps.append, clock=lambda: 0, max_requests=2)
     monkeypatch.setattr("ir_hw1.library.PMCClient", lambda: client)
-    records = download_pmids(tmp_path, ["999", "1000", "1001", "1002"])
-    assert [r["status"] for r in records] == ["imported", "imported", "download_failed", "download_failed"]
+    records = download_pmids(tmp_path, ["999", "1000", "1001", "1002", "1003", "1004"])
+    assert [r["status"] for r in records] == ["imported"] * 4 + ["download_failed"] * 2
     assert client.request_count == session.get.call_count == 2
     assert sleeps == [0, 1.0]
-    assert all("請求上限" in r["reason"] for r in records[2:])
+    assert all("請求上限" in r["reason"] for r in records[4:])
 
 
 def test_batch_writer_lock_rejects_concurrent_update(tmp_path, monkeypatch):
@@ -119,7 +126,7 @@ def test_ui_list_preview_download_feedback_search_and_restart(tmp_path, monkeypa
     monkeypatch.setenv("IR_HW1_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     client = Mock()
-    client.get.side_effect = [(pubmed("999"), PUBMED_URL), requests.Timeout()]
+    client.get.side_effect = [(pubmed("999"), PUBMED_URL)]
     monkeypatch.setattr("ir_hw1.library.PMCClient", lambda: client)
     real_uploader = st.file_uploader
     uploaded = {"raw": None}
@@ -143,9 +150,9 @@ def test_ui_list_preview_download_feedback_search_and_restart(tmp_path, monkeypa
     assert not app.exception
     assert any("新增／更新 1 篇" in s.value and "失敗 1 篇" in s.value for s in app.success)
     assert any("部分文章未能加入" in w.value for w in app.warning)
-    assert client.get.call_count == 2
+    assert client.get.call_count == 1
     app.run()
-    assert client.get.call_count == 2  # A rerun is not a second download.
+    assert client.get.call_count == 1  # A rerun is not a second download.
     app.radio(key="view").set_value("搜尋文章").run()
     app.text_input(key="query").set_value("antibody")
     app.button[0].click().run()

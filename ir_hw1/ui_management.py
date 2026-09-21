@@ -1,5 +1,6 @@
 """Streamlit article management; storage and network logic live in library.py."""
 import hashlib
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -57,6 +58,9 @@ def article_selection(rows: list[dict], prefix: str, generation: int) -> list[st
 
 def show_management(data_dir: Path, documents: dict) -> None:
     st.subheader("文章管理")
+    offline_demo = os.environ.get("IR_HW1_OFFLINE_DEMO") == "1"
+    if offline_demo:
+        st.warning("目前是離線展示模式，已停用網路下載。請關閉離線展示程序，再以 scripts/start_demo.ps1 啟動一般模式。搜尋及本機管理仍可使用。")
     st.caption("加入或刪除後立即更新搜尋；上傳及本機管理可離線使用，新文章下載需要網路。")
     # Keep success/error feedback in one slot; tabs must not move between reruns.
     with st.container(key="management_feedback"):
@@ -97,7 +101,7 @@ def show_management(data_dir: Path, documents: dict) -> None:
             st.caption("摘要由 PubMed 提供；全文需有可取得的 PMC XML 與可辨識的 Creative Commons 授權。自動下載限定英文文章。")
             with st.form("pmid_download_form"):
                 pmid = st.text_input("PMID 或 PMCID", placeholder="例如：23193287 或 PMC3531190", key="download_pmid", max_chars=40)
-                requested = st.form_submit_button("下載並加入搜尋", key="fetch_pmid", type="primary")
+                requested = st.form_submit_button("下載並加入搜尋", key="fetch_pmid", type="primary", disabled=offline_demo)
             if requested:
                 with st.spinner("正在取得文章並更新索引…"):
                     records = download_pmid(data_dir, pmid)
@@ -105,6 +109,7 @@ def show_management(data_dir: Path, documents: dict) -> None:
             st.markdown("**從 TXT 批次下載 PMID 摘要**")
             st.caption("上傳每行一個 PMID 的 .txt 清單，先預覽再下載。每次最多 100 個不同 PMID、檔案上限 1 MiB；空行與重複項目會略過。")
             st.caption("每個 PMID 讀取摘要正文；已存全文的同篇文章也會切換為摘要範圍。成功的文章立即保存，失敗項目會列出原因，可重新上傳清單重試。")
+            st.caption("每 20 個 PMID 合併下載，完成後統一更新索引；連線持續失敗時停止後續批次。")
             pmid_file = st.file_uploader("選擇 PMID 清單 TXT", type=["txt"], max_upload_size=1,
                                          key=f"pmid_list_upload_{generation}")
             pmid_list = None
@@ -117,11 +122,11 @@ def show_management(data_dir: Path, documents: dict) -> None:
                     st.caption(f"共 {len(pmid_list.pmids)} 個不同 PMID；已略過 {pmid_list.duplicates} 個重複項目。")
                     with st.expander("預覽 PMID 清單"):
                         st.dataframe(pd.DataFrame({"PMID": pmid_list.pmids}), hide_index=True)
-            if st.button("批次下載並加入搜尋", key="fetch_pmid_list", disabled=pmid_list is None):
+            if st.button("批次下載並加入搜尋", key="fetch_pmid_list", disabled=pmid_list is None or offline_demo):
                 if pmid_list is not None:
                     progress = st.progress(0, text="準備下載 PMID 清單…")
                     def update_progress(done: int, total: int, pmid: str) -> None:
-                        progress.progress(done / total, text=f"已處理 {done}/{total} 篇 · PMID {pmid}")
+                        progress.progress(done / total, text=f"已處理 {done}/{total} 篇 · 正在處理 PMID {pmid}")
                     records = download_pmids(data_dir, pmid_list.pmids, progress=update_progress)
                     count = sum(r["status"] in {"imported", "updated"} for r in records)
                     existing = sum(r["status"] == "duplicate" for r in records)

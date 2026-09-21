@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode
+from xml.etree.ElementTree import tostring
 
 import requests
 from filelock import FileLock
@@ -20,6 +21,28 @@ from .xml_parser import MAX_XML_BYTES, ParseError, articles_in_xml, parse_articl
 ID_CONVERTER_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 PUBMED_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 MAX_PMIDS_PER_BATCH = 100
+PMIDS_PER_REQUEST = 20
+
+
+def ensure_online_download() -> None:
+    if os.environ.get("IR_HW1_OFFLINE_DEMO") == "1":
+        raise ValueError("目前以離線展示模式啟動，已停用下載。請關閉離線展示程序，再以 scripts/start_demo.ps1 啟動一般模式。")
+
+
+def download_failure(data_dir: Path, pmid: str, pmcid: str, source_url: str, exc: Exception) -> dict:
+    reason = str(exc)
+    if isinstance(exc, requests.exceptions.SSLError):
+        reason = "NCBI HTTPS 憑證驗證失敗，請檢查系統時間及系統信任憑證。"
+    elif isinstance(exc, requests.exceptions.ProxyError):
+        reason = "無法透過代理伺服器連線至 NCBI，請檢查代理設定。"
+    elif isinstance(exc, requests.Timeout):
+        reason = "NCBI 連線逾時，本次下載已停止，請檢查網路或稍後重試。"
+    elif isinstance(exc, requests.RequestException):
+        reason = "無法連線到 NCBI 服務，請檢查網路或稍後重試。" + f"（{type(exc).__name__}）"
+    record = {"status": "download_failed", "pmid": pmid, "pmcid": pmcid,
+              "source_url": source_url, "acquired_at": utc_now(), "reason": reason}
+    append_manifest(data_dir, record)
+    return record
 
 
 def refresh_index(data_dir: Path) -> None:
@@ -90,9 +113,11 @@ def resolve_pmid(client: PMCClient, pmid: str) -> tuple[str, str]:
     return record["pmcid"], url
 
 
-def reuse_article(data_dir: Path, previous: Document, content_scope: str) -> list[dict] | None:
+def reuse_article(data_dir: Path, previous: Document, content_scope: str, *,
+                  publish_index: bool = True) -> list[dict] | None:
     if previous.content_scope == content_scope:
-        refresh_index(data_dir)
+        if publish_index:
+            refresh_index(data_dir)
         return [{"pmcid": previous.pmcid, "pmid": previous.pmid, "status": "duplicate",
                  "content_scope": content_scope, "reason": "文章已在本機，可直接搜尋。"}]
     source = data_dir / previous.raw_path
@@ -106,12 +131,14 @@ def reuse_article(data_dir: Path, previous: Document, content_scope: str) -> lis
     records = import_bytes(raw, data_dir, previous.source_url, previous.raw_path,
                            previous.acquired_at, expected_pmcid=previous.pmcid,
                            content_scope=content_scope, restore_deleted=True)
-    refresh_index(data_dir)
+    if publish_index:
+        refresh_index(data_dir)
     return records
 
 
 def download_pmid(data_dir: Path, value: str) -> list[dict]:
     """PMID reads PubMed abstracts; PMC-prefixed IDs read PMC full text."""
+    ensure_online_download()
     data_dir.mkdir(parents=True, exist_ok=True)
     with FileLock(str(Path.home() / ".ir-hw1-pmc-download.lock"), timeout=0), \
             FileLock(str(data_dir / ".writer.lock"), timeout=0):
@@ -120,29 +147,76 @@ def download_pmid(data_dir: Path, value: str) -> list[dict]:
 
 def download_pmids(data_dir: Path, values: list[str], *,
                    progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
-    """Validate first; share locks, throttling and request budget across the batch."""
+    """Fetch groups of PMIDs, persist per article, and publish the index once."""
+    ensure_online_download()
     pmids = list(dict.fromkeys(normalize_pmid(value) for value in values))
     if not pmids or len(pmids) > MAX_PMIDS_PER_BATCH:
         raise ValueError(f"每次請提供 1–{MAX_PMIDS_PER_BATCH} 個不同的 PMID。")
     data_dir.mkdir(parents=True, exist_ok=True)
     with FileLock(str(Path.home() / ".ir-hw1-pmc-download.lock"), timeout=0), \
             FileLock(str(data_dir / ".writer.lock"), timeout=0):
-        load_documents(data_dir)  # Refuse a batch while interrupted storage needs recovery.
-        client = PMCClient()
-        results = []
+        documents = load_documents(data_dir)  # Refuse interrupted storage.
+        by_pmid = {doc.pmid: doc for doc in documents.values() if doc.pmid}
+        results, pending = {}, []
+        client = None
+        def report(pmid: str) -> None:
+            if progress:
+                progress(len(results), len(pmids), pmid)
         try:
-            for position, pmid in enumerate(pmids):
-                if progress:
-                    progress(position, len(pmids), pmid)
-                results.extend(_download_article(data_dir, pmid, client=client))
-                if progress:
-                    progress(position + 1, len(pmids), pmid)
+            for pmid in pmids:
+                reused = reuse_article(data_dir, by_pmid[pmid], "abstract", publish_index=False) if pmid in by_pmid else None
+                if reused is not None:
+                    results[pmid] = reused
+                    report(pmid)
+                else:
+                    pending.append(pmid)
+            if pending:
+                client = PMCClient()
+            for start in range(0, len(pending), PMIDS_PER_REQUEST):
+                group = pending[start:start + PMIDS_PER_REQUEST]
+                report(", ".join(group))
+                params = {"db": "pubmed", "id": ",".join(group), "retmode": "xml", "tool": "IR-HW1"}
+                if email := os.environ.get("NCBI_EMAIL", "").strip():
+                    params["email"] = email
+                source_url = PUBMED_URL + "?" + urlencode(params)
+                try:
+                    raw, source_url = client.get(params, endpoint=PUBMED_URL)
+                    articles = articles_in_xml(raw)
+                except (requests.RequestException, ValueError) as exc:
+                    # A service/transport failure affects the remaining batch too.
+                    # Do not multiply three HTTP retries by every article.
+                    for pmid in pending[start:]:
+                        results[pmid] = [download_failure(data_dir, pmid, "", source_url, exc)]
+                        report(pmid)
+                    break
+                returned = {}
+                for article in articles:
+                    try:
+                        document = parse_article(article, content_scope="abstract")
+                    except ParseError:
+                        continue  # Missing/invalid records are reported by requested PMID below.
+                    if document.pmid in group:
+                        returned.setdefault(document.pmid, []).append(article)
+                for pmid in group:
+                    matches = returned.get(pmid, [])
+                    if len(matches) != 1:
+                        exc = ValueError("NCBI 未回傳此 PMID 的唯一有效文章，請確認編號或稍後重試。")
+                        results[pmid] = [download_failure(data_dir, pmid, "", source_url, exc)]
+                    else:
+                        article_raw = tostring(matches[0], encoding="utf-8", xml_declaration=True)
+                        results[pmid] = _download_article(data_dir, pmid, client=client,
+                            fetched=(article_raw, source_url), publish_index=False)
+                    report(pmid)
         finally:
-            client.session.close()
-        return results
+            if client is not None:
+                client.session.close()
+            if any(r["status"] in {"imported", "updated", "duplicate"} for records in results.values() for r in records):
+                refresh_index(data_dir)
+        return [r for pmid in pmids for r in results[pmid]]
 
 
-def _download_article(data_dir: Path, value: str, *, client: PMCClient | None = None) -> list[dict]:
+def _download_article(data_dir: Path, value: str, *, client: PMCClient | None = None,
+                      fetched: tuple[bytes, str] | None = None, publish_index: bool = True) -> list[dict]:
     """Caller owns download/writer locks; each completed article persists its index."""
     match = re.fullmatch(r"PMC[1-9][0-9]*", value.strip(), re.IGNORECASE)
     pmcid = match.group().upper() if match else ""
@@ -151,7 +225,7 @@ def _download_article(data_dir: Path, value: str, *, client: PMCClient | None = 
     documents = load_documents(data_dir)
     previous = documents.get(pmcid) if pmcid else next((d for d in documents.values() if d.pmid == pmid), None)
     if previous:
-        reused = reuse_article(data_dir, previous, scope)
+        reused = reuse_article(data_dir, previous, scope, publish_index=publish_index)
         if reused is not None:
             return reused
     owns_client = client is None
@@ -159,7 +233,9 @@ def _download_article(data_dir: Path, value: str, *, client: PMCClient | None = 
         client = PMCClient()
     source_url = OAI_URL if pmcid else PUBMED_URL
     try:
-        if pmcid:
+        if fetched is not None:
+            raw, source_url = fetched
+        elif pmcid:
             params = {"verb": "GetRecord", "metadataPrefix": "pmc", "identifier": "oai:pubmedcentral.nih.gov:" + pmcid[3:]}
             source_url = OAI_URL + "?" + urlencode(params)
             raw, source_url = client.get(params)
@@ -181,16 +257,13 @@ def _download_article(data_dir: Path, value: str, *, client: PMCClient | None = 
         atomic_write(data_dir / relative, raw)
         records = import_bytes(raw, data_dir, source_url, relative, require_reuse=scope == "full",
                                expected_pmcid=parsed[0].pmcid, restore_deleted=True, content_scope=scope)
-        refresh_index(data_dir)
+        if publish_index:
+            refresh_index(data_dir)
         return records
+    except StorageError:
+        raise
     except (requests.RequestException, ValueError) as exc:
-        reason = str(exc)
-        if isinstance(exc, requests.RequestException):
-            reason = "無法連線到 NCBI 服務，請檢查網路或稍後重試。" + f"（{type(exc).__name__}）"
-        record = {"status": "download_failed", "pmid": pmid, "pmcid": pmcid,
-                  "source_url": source_url, "acquired_at": utc_now(), "reason": reason}
-        append_manifest(data_dir, record)
-        return [record]
+        return [download_failure(data_dir, pmid, pmcid, source_url, exc)]
     finally:
         if owns_client:
             client.session.close()

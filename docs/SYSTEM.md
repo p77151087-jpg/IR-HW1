@@ -128,7 +128,9 @@ CLI 可明確指定 `--mode AND`、`--mode OR`、`--mode PHRASE`。AND 取交集
 
 2026-09-21 新增 PMID TXT 清單：下載分頁先由 `pmid_list.parse_pmid_list` 解碼及逐行驗證，忽略空行並依首次順序去重；可接受 UTF-8 BOM 及帶 BOM 的 UTF-16，限制 1 MiB／100 個不同 PMID。無效行會阻止下載並指出行號。上傳只預覽，按批次下載才呼叫 `library.download_pmids`。PMID 一律取得摘要，包含沿用既有同篇全文切換為摘要的規則。
 
-單篇與批次共用 `_download_article`；批次在同一組下載鎖／writer lock 內依序處理，整批共用一個 `PMCClient`、1 秒最小請求間距及 100 次 HTTP 嘗試預算，重試計入預算。每篇成功後立即保存 XML、文章及更新索引；網路／格式／語言錯誤記錄後繼續處理下一篇，儲存錯誤則停止。畫面提供進度與逐篇結果，重新上傳清單時跳過已存在的同範圍文章。TXT 不作為文章正文或 raw 自動同步來源。
+單篇與批次共用 `_download_article`；批次在同一組下載鎖／writer lock 內，每 20 個待下載 PMID 合併為一次 EFetch 請求。依官方支援的逗號分隔 ID 清單取得回應（[EFetch 文件](https://www.ncbi.nlm.nih.gov/books/NBK25499/#chapter4.EFetch)），整批共用一個 `PMCClient`、1 秒最小請求間距及 100 次 HTTP 嘗試預算，重試計入預算。先重用已存在文章，再依 PMID 對應回應，忽略非請求 ID，拒絕重複 ID、缺少的 ID 與非英文文章；合格元素拆成單篇 XML 保存，原文／結構不變，序列化格式不保證與 API 原始位元組相同。沒有改寫既有 raw XML。
+
+每篇成功後立即保存 XML 與文章；最後在 `finally` 統一更新索引，因此部分成功後遇到下載或儲存失敗也會嘗試發布已完成資料。文章格式／語言錯誤不阻斷同批其他篇；服務或網路錯誤停止後續批次，避免逐篇倍增重試等待，儲存錯誤則直接回報。畫面提供進度與逐篇結果，重送時跳過已存在同範圍文章。離線展示啟動器設定 `IR_HW1_OFFLINE_DEMO=1`，UI 明示並停用下載，後端也會立即阻擋；需重啟一般模式才能下載。TXT 不作為文章正文或 raw 自動同步來源。
 
 上傳檔名不作為磁碟路徑；以 SHA-256 命名保存，防止同名覆寫及路徑穿越。每檔最多 25 MiB，多篇 XML 逐篇記錄結果，無有效文章的檔案留在 rejected。PMID 直接由 PubMed EFetch 取得摘要，PMCID 經 PMC OAI 取得全文；共用單線、有重試與上限的 PMCClient。確認 PMID／PMCID、讀取範圍及英文後才進入 raw，PMC 全文另檢查 CC 授權。成功／失敗與來源都寫入 manifest；本機已存在且範圍相同者不重複下載。
 

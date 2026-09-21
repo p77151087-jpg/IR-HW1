@@ -4,6 +4,7 @@ This does not change Windows networking/firewall settings. Browser access to
 127.0.0.1 remains available. External source links require an online browser.
 """
 import ipaddress
+import os
 import socket
 import sys
 from pathlib import Path
@@ -40,6 +41,7 @@ def offline_connect_ex(sock, address):
 
 socket.socket.connect = offline_connect
 socket.socket.connect_ex = offline_connect_ex
+os.environ["IR_HW1_OFFLINE_DEMO"] = "1"
 
 if __name__ == "__main__":
     from streamlit.web.cli import main
