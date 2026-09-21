@@ -126,7 +126,11 @@ CLI 可明確指定 `--mode AND`、`--mode OR`、`--mode PHRASE`。AND 取交集
 
 `ui_management.py` 提供上傳、PMID 下載、刪除／還原三個分頁；`library.py` 協調檔案保存、既有 parser 與四組索引。空資料庫仍能進入管理頁，上傳後立即可搜尋。語料 fingerprint 改變時重設搜尋分頁與已開啟文章，避免沿用已刪除的結果。
 
-上傳檔名不作為磁碟路徑；以 SHA-256 命名保存，防止同名覆寫及路徑穿越。每檔最多 25 MiB，多篇 XML 逐篇記錄結果，無有效文章的檔案留在 rejected。PMID 使用官方 ID Converter（明確傳 `idtype=pmid`）轉換，再透過既有單線、有重試與上限的 PMCClient 取得 OAI XML；確認 PMID／PMCID、英文及 CC 授權後才進入 raw。成功取得的文章按現有內容匯入；尚未公開的 embargo 文章仍由 API 轉換階段處理。成功／失敗與轉換來源都寫入 manifest；本機已存在者不重複下載。
+2026-09-21 新增 PMID TXT 清單：下載分頁先由 `pmid_list.parse_pmid_list` 解碼及逐行驗證，忽略空行並依首次順序去重；可接受 UTF-8 BOM 及帶 BOM 的 UTF-16，限制 1 MiB／100 個不同 PMID。無效行會阻止下載並指出行號。上傳只預覽，按批次下載才呼叫 `library.download_pmids`。PMID 一律取得摘要，包含沿用既有同篇全文切換為摘要的規則。
+
+單篇與批次共用 `_download_article`；批次在同一組下載鎖／writer lock 內依序處理，整批共用一個 `PMCClient`、1 秒最小請求間距及 100 次 HTTP 嘗試預算，重試計入預算。每篇成功後立即保存 XML、文章及更新索引；網路／格式／語言錯誤記錄後繼續處理下一篇，儲存錯誤則停止。畫面提供進度與逐篇結果，重新上傳清單時跳過已存在的同範圍文章。TXT 不作為文章正文或 raw 自動同步來源。
+
+上傳檔名不作為磁碟路徑；以 SHA-256 命名保存，防止同名覆寫及路徑穿越。每檔最多 25 MiB，多篇 XML 逐篇記錄結果，無有效文章的檔案留在 rejected。PMID 直接由 PubMed EFetch 取得摘要，PMCID 經 PMC OAI 取得全文；共用單線、有重試與上限的 PMCClient。確認 PMID／PMCID、讀取範圍及英文後才進入 raw，PMC 全文另檢查 CC 授權。成功／失敗與來源都寫入 manifest；本機已存在且範圍相同者不重複下載。
 
 刪除採可還原方式：先原子寫入 `deleted_articles.json` 的文章備份與刪除時間，再更新有效文章及原詞／Porter 索引。所有文章載入都排除這些 PMCID，因此中斷或重啟後不會誤搜到已刪除文章；raw 同步與 CLI 匯入會略過回收筒中的 ID。刪掉全部文章時仍保存有效的空索引。回收筒是本機狀態；移機時需連同整個資料目錄備份。
 

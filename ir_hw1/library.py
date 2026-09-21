@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlencode
 
 import requests
@@ -18,6 +19,7 @@ from .xml_parser import MAX_XML_BYTES, ParseError, articles_in_xml, parse_articl
 
 ID_CONVERTER_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 PUBMED_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+MAX_PMIDS_PER_BATCH = 100
 
 
 def refresh_index(data_dir: Path) -> None:
@@ -110,56 +112,87 @@ def reuse_article(data_dir: Path, previous: Document, content_scope: str) -> lis
 
 def download_pmid(data_dir: Path, value: str) -> list[dict]:
     """PMID reads PubMed abstracts; PMC-prefixed IDs read PMC full text."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(Path.home() / ".ir-hw1-pmc-download.lock"), timeout=0), \
+            FileLock(str(data_dir / ".writer.lock"), timeout=0):
+        return _download_article(data_dir, value)
+
+
+def download_pmids(data_dir: Path, values: list[str], *,
+                   progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
+    """Validate first; share locks, throttling and request budget across the batch."""
+    pmids = list(dict.fromkeys(normalize_pmid(value) for value in values))
+    if not pmids or len(pmids) > MAX_PMIDS_PER_BATCH:
+        raise ValueError(f"每次請提供 1–{MAX_PMIDS_PER_BATCH} 個不同的 PMID。")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(Path.home() / ".ir-hw1-pmc-download.lock"), timeout=0), \
+            FileLock(str(data_dir / ".writer.lock"), timeout=0):
+        load_documents(data_dir)  # Refuse a batch while interrupted storage needs recovery.
+        client = PMCClient()
+        results = []
+        try:
+            for position, pmid in enumerate(pmids):
+                if progress:
+                    progress(position, len(pmids), pmid)
+                results.extend(_download_article(data_dir, pmid, client=client))
+                if progress:
+                    progress(position + 1, len(pmids), pmid)
+        finally:
+            client.session.close()
+        return results
+
+
+def _download_article(data_dir: Path, value: str, *, client: PMCClient | None = None) -> list[dict]:
+    """Caller owns download/writer locks; each completed article persists its index."""
     match = re.fullmatch(r"PMC[1-9][0-9]*", value.strip(), re.IGNORECASE)
     pmcid = match.group().upper() if match else ""
     pmid = "" if pmcid else normalize_pmid(value)
     scope = "full" if pmcid else "abstract"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    # Shared with the CLI downloader: do not make concurrent PMC requests.
-    with FileLock(str(Path.home() / ".ir-hw1-pmc-download.lock"), timeout=0), \
-            FileLock(str(data_dir / ".writer.lock"), timeout=0):
-        documents = load_documents(data_dir)
-        previous = documents.get(pmcid) if pmcid else next((d for d in documents.values() if d.pmid == pmid), None)
-        if previous:
-            reused = reuse_article(data_dir, previous, scope)
-            if reused is not None:
-                return reused
+    documents = load_documents(data_dir)
+    previous = documents.get(pmcid) if pmcid else next((d for d in documents.values() if d.pmid == pmid), None)
+    if previous:
+        reused = reuse_article(data_dir, previous, scope)
+        if reused is not None:
+            return reused
+    owns_client = client is None
+    if client is None:
         client = PMCClient()
-        source_url = OAI_URL if pmcid else PUBMED_URL
-        try:
-            if pmcid:
-                params = {"verb": "GetRecord", "metadataPrefix": "pmc", "identifier": "oai:pubmedcentral.nih.gov:" + pmcid[3:]}
-                source_url = OAI_URL + "?" + urlencode(params)
-                raw, source_url = client.get(params)
-            else:
-                params = {"db": "pubmed", "id": pmid, "retmode": "xml", "tool": "IR-HW1"}
-                if email := os.environ.get("NCBI_EMAIL", "").strip():
-                    params["email"] = email
-                raw, source_url = client.get(params, endpoint=PUBMED_URL)
-            parsed = [parse_article(article, content_scope=scope) for article in articles_in_xml(raw)]
-            if (len(parsed) != 1 or (pmcid and parsed[0].pmcid != pmcid) or (pmid and parsed[0].pmid != pmid)
-                    or parsed[0].content_scope != scope):
-                raise ValueError("下載文章的 PMID／PMCID 與查詢不一致，已停止匯入。")
-            if scope == "full" and not reusable_license(parsed[0]):
-                raise ValueError("文章未提供本系統可辨識的 Creative Commons 授權，無法自動匯入；可自行確認權利後上傳 XML。")
-            if parsed[0].language.lower() not in {"en", "eng", "en-us", "en-gb"}:
-                raise ValueError("目前自動下載限定英文文章。")
-            identifier = pmcid or "PMID" + pmid
-            relative = f"raw/{identifier}-{hashlib.sha256(raw).hexdigest()[:20]}.xml"
-            atomic_write(data_dir / relative, raw)
-            records = import_bytes(raw, data_dir, source_url, relative, require_reuse=scope == "full",
-                                   expected_pmcid=parsed[0].pmcid, restore_deleted=True, content_scope=scope)
-            refresh_index(data_dir)
-            return records
-        except (requests.RequestException, ValueError) as exc:
-            reason = str(exc)
-            if isinstance(exc, requests.RequestException):
-                reason = "無法連線到 NCBI 服務，請檢查網路或稍後重試。" + f"（{type(exc).__name__}）"
-            record = {"status": "download_failed", "pmid": pmid, "pmcid": pmcid,
-                      "source_url": source_url, "acquired_at": utc_now(), "reason": reason}
-            append_manifest(data_dir, record)
-            return [record]
-        finally:
+    source_url = OAI_URL if pmcid else PUBMED_URL
+    try:
+        if pmcid:
+            params = {"verb": "GetRecord", "metadataPrefix": "pmc", "identifier": "oai:pubmedcentral.nih.gov:" + pmcid[3:]}
+            source_url = OAI_URL + "?" + urlencode(params)
+            raw, source_url = client.get(params)
+        else:
+            params = {"db": "pubmed", "id": pmid, "retmode": "xml", "tool": "IR-HW1"}
+            if email := os.environ.get("NCBI_EMAIL", "").strip():
+                params["email"] = email
+            raw, source_url = client.get(params, endpoint=PUBMED_URL)
+        parsed = [parse_article(article, content_scope=scope) for article in articles_in_xml(raw)]
+        if (len(parsed) != 1 or (pmcid and parsed[0].pmcid != pmcid) or (pmid and parsed[0].pmid != pmid)
+                or parsed[0].content_scope != scope):
+            raise ValueError("下載文章的 PMID／PMCID 與查詢不一致，已停止匯入。")
+        if scope == "full" and not reusable_license(parsed[0]):
+            raise ValueError("文章未提供本系統可辨識的 Creative Commons 授權，無法自動匯入；可自行確認權利後上傳 XML。")
+        if parsed[0].language.lower() not in {"en", "eng", "en-us", "en-gb"}:
+            raise ValueError("目前自動下載限定英文文章。")
+        identifier = pmcid or "PMID" + pmid
+        relative = f"raw/{identifier}-{hashlib.sha256(raw).hexdigest()[:20]}.xml"
+        atomic_write(data_dir / relative, raw)
+        records = import_bytes(raw, data_dir, source_url, relative, require_reuse=scope == "full",
+                               expected_pmcid=parsed[0].pmcid, restore_deleted=True, content_scope=scope)
+        refresh_index(data_dir)
+        return records
+    except (requests.RequestException, ValueError) as exc:
+        reason = str(exc)
+        if isinstance(exc, requests.RequestException):
+            reason = "無法連線到 NCBI 服務，請檢查網路或稍後重試。" + f"（{type(exc).__name__}）"
+        record = {"status": "download_failed", "pmid": pmid, "pmcid": pmcid,
+                  "source_url": source_url, "acquired_at": utc_now(), "reason": reason}
+        append_manifest(data_dir, record)
+        return [record]
+    finally:
+        if owns_client:
             client.session.close()
 
 

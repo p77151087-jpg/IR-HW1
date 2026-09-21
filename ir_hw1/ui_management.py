@@ -6,7 +6,8 @@ import pandas as pd
 import streamlit as st
 from filelock import Timeout
 
-from .library import delete_articles, download_pmid, restore_articles, upload_xml
+from .library import delete_articles, download_pmid, download_pmids, restore_articles, upload_xml
+from .pmid_list import parse_pmid_list
 from .purge import purge_articles
 from .storage import load_deleted
 
@@ -101,6 +102,31 @@ def show_management(data_dir: Path, documents: dict) -> None:
                 with st.spinner("正在取得文章並更新索引…"):
                     records = download_pmid(data_dir, pmid)
                 finish_action("文章查詢完成，結果如下。", records)
+            st.markdown("**從 TXT 批次下載 PMID 摘要**")
+            st.caption("上傳每行一個 PMID 的 .txt 清單，先預覽再下載。每次最多 100 個不同 PMID、檔案上限 1 MiB；空行與重複項目會略過。")
+            st.caption("每個 PMID 讀取摘要正文；已存全文的同篇文章也會切換為摘要範圍。成功的文章立即保存，失敗項目會列出原因，可重新上傳清單重試。")
+            pmid_file = st.file_uploader("選擇 PMID 清單 TXT", type=["txt"], max_upload_size=1,
+                                         key=f"pmid_list_upload_{generation}")
+            pmid_list = None
+            if pmid_file is not None:
+                try:
+                    pmid_list = parse_pmid_list(pmid_file.getvalue())
+                except ValueError as exc:
+                    st.warning(str(exc))
+                else:
+                    st.caption(f"共 {len(pmid_list.pmids)} 個不同 PMID；已略過 {pmid_list.duplicates} 個重複項目。")
+                    with st.expander("預覽 PMID 清單"):
+                        st.dataframe(pd.DataFrame({"PMID": pmid_list.pmids}), hide_index=True)
+            if st.button("批次下載並加入搜尋", key="fetch_pmid_list", disabled=pmid_list is None):
+                if pmid_list is not None:
+                    progress = st.progress(0, text="準備下載 PMID 清單…")
+                    def update_progress(done: int, total: int, pmid: str) -> None:
+                        progress.progress(done / total, text=f"已處理 {done}/{total} 篇 · PMID {pmid}")
+                    records = download_pmids(data_dir, pmid_list.pmids, progress=update_progress)
+                    count = sum(r["status"] in {"imported", "updated"} for r in records)
+                    existing = sum(r["status"] == "duplicate" for r in records)
+                    failed = len(records) - count - existing
+                    finish_action(f"清單處理完成：新增／更新 {count} 篇、已存在 {existing} 篇、失敗 {failed} 篇。", records)
         with delete_tab:
             st.write("刪除後文章會移到回收筒，不再出現在搜尋結果；重新整理或重啟也不會自動加回。")
             st.markdown("**本機文章：批次移至回收筒**")
